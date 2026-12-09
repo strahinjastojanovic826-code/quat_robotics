@@ -8,6 +8,18 @@
 - **Separated Logic and Precision**: Isolates quaternary algebra, stream packing (`QuatStream`), and lock-free `SpscQuatRing` queues in `logic` from `Fixed32` (Q32.32) math, `GearRatio` conversions, and nanosecond `RtBudget` timing checks in `precision`.
 - **Sub-Millisecond Hard-Real-Time Control**: Runs deterministic control ticks in `stepper` and `actuator` without heap allocations or blocking calls, supporting trapezoidal step ramping, limit/fault latching, fixed-point PID control, and fail-safe braking on deadline overrun streaks.
 - **Modular `no_std` Architecture**: Organizes functionality across dedicated modules (`logic`, `precision`, `stepper`, `actuator`) with a clean public re-export surface in `lib.rs`.
+- **Quaternary Framing & Cache-Aligned SPSC Ring**: Adds `FramedQuatPack4` checksum/sequence framing, `QuatWord32` checked lane access and checksums, and cache-line-aligned `SpscQuatRing` telemetry (`drop_count`, `empty_count`, `high_water`) without heap allocations.
+- **Configurable Fixed-Point Rounding & Motion Shaping**: Supports `RoundingMode` (`Trunc`, `Floor`, `RoundNearest`) on `Fixed32` and `GearRatio` conversions, along with `abs_sat`, `deadband`, `rate_limit`, `TrapezoidProfile`, `HomingController`, and `BacklashCompensator` for deterministic axis control.
+- **Feedback Supervision & Diagnostic Telemetry**: Provides `FailSafeSupervisor` for following-error monitoring and fail-safe latching, `JitterWindow` sliding-window timing analysis, and structured telemetry snapshots (`StepperBankTelemetry`, `ActuatorTelemetry`, `EngineTelemetry`) with documented `unsafe` raw memory helpers.
+
+### Lock-Free SPSC Ring Buffer Safety Overview
+
+`quat_robotics/src/logic.rs` implements `SpscQuatRing<const N: usize>`, a lock-free, allocation-free Single-Producer Single-Consumer (SPSC) ring buffer for `QuatPack4` frames with effective capacity `N - 1` (requiring `N >= 2`).
+
+- **Raw Telemetry Pointer Writes**: `HardRtEngine::write_telemetry_raw` writes `EngineTelemetry` snapshots via a raw `*mut` pointer and is marked `unsafe`—callers must guarantee non-null pointer validity, proper alignment, no concurrent aliasing, and full `// SAFETY:` invariants at every call site
+
+- **Synchronization model**: Uses `UnsafeCell<QuatPack4>` slots paired with `AtomicUsize` `head` and `tail` indices and `Acquire`/`Release` ordering (`Relaxed` for the owning thread's own index load) to separate producer writes (`slots[h]`, advancing `head`) from consumer reads (`slots[t]`, advancing `tail`).
+- **Safety model**: Sharing `SpscQuatRing<N>` across threads requires a single producer and a single consumer upholding SPSC discipline, valid capacity (`N >= 2`), and non-overlapping slot ownership synchronized by `head` and `tail`. See [`SAFETY.md`](SAFETY.md) for full details.
 
 ## Licensing
 
@@ -23,39 +35,90 @@ For commercial licensing inquiries, please contact: `strahinjastojanovic826@gmai
 
 ## 📊 Benchmark
 
-| Test Name | Status | Iterations | Total Time (ns) | Avg Time (ns) | Max Time (ns) | Avg (µs) | Max (µs) |
-| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `test_08_stepper_axis_ramping` | ok | 25,000 | 1,930,300 | 77 | 22,500 | 0.077 | 22.500 |
-| `test_10_spsc_quat_ring_throughput` | ok | 25,000 | 2,002,500 | 80 | 4,500 | 0.080 | 4.500 |
-| `test_09_closed_loop_actuator_pid` | ok | 25,000 | 2,117,800 | 84 | 2,700 | 0.084 | 2.700 |
-| `test_07_gear_ratio_bidirectional` | ok | 30,000 | 2,295,400 | 76 | 11,400 | 0.076 | 11.400 |
-| `test_05_quat_word32_16_lanes` | ok | 40,000 | 2,238,100 | 55 | 12,100 | 0.055 | 12.100 |
-| `test_03_fixed32_basic_math` | ok | 50,000 | 2,242,300 | 44 | 8,400 | 0.044 | 8.400 |
-| `test_01_quat_basic_algebra` | ok | 50,000 | 3,042,900 | 60 | 9,800 | 0.060 | 9.800 |
-| `test_02_quat_pack4_75_percent_savings` | ok | 50,000 | 3,293,700 | 65 | 13,400 | 0.065 | 13.400 |
-| `test_04_quat_pack4_vector_ops` | ok | 40,000 | 4,497,900 | 112 | 97,600 | 0.112 | 97.600 |
-| `test_11_hard_rt_engine_overrun_failsafe` | ok | 20,000 | 5,536,300 | 276 | 14,100 | 0.276 | 14.100 |
-| `test_06_quat_stream_pack_unpack` | ok | 30,000 | 9,625,500 | 320 | 9,800 | 0.320 | 9.800 |
-| `test_12_full_4x4_motion_stress_storm` | ok | 50,000 | 18,240,600 | 364 | 30,700 | 0.364 | 30.700 |
+| Test Name | Category / Scope | Iterations | Total Time (ns) | Avg / Iter (ns) | Max / Iter (ns) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `test_01_quat_basic_algebra` | Quaternary 2-bit encoding & modular algebra | 50,000 | 4,672,400 | 93 | 1,316,900 |
+| `test_02_quat_pack4_75_percent_savings` | `QuatPack4` 1-byte packing (75% size reduction) | 50,000 | 3,249,500 | 64 | 53,300 |
+| `test_03_fixed32_basic_math` | `Fixed32` (Q32.32) saturating arithmetic | 50,000 | 2,189,300 | 43 | 16,400 |
+| `test_04_quat_pack4_vector_ops` | Vector lane operations on `QuatPack4` | 40,000 | 4,275,000 | 106 | 16,600 |
+| `test_05_quat_word32_16_lanes` | `QuatWord32` 16 quaternary lanes in 4 bytes | 40,000 | 2,143,500 | 53 | 3,100 |
+| `test_06_quat_stream_pack_unpack` | `QuatStream` slice packing & unpacking | 30,000 | 13,092,900 | 436 | 367,200 |
+| `test_07_gear_ratio_bidirectional` | `GearRatio` forward & reverse Q32.32 conversion | 30,000 | 2,221,000 | 74 | 20,100 |
+| `test_08_stepper_axis_ramping` | `StepperAxis` ramping & step accumulation | 25,000 | 4,103,400 | 164 | 2,051,100 |
+| `test_09_closed_loop_actuator_pid` | `ClosedLoopActuator` PID position tracking | 25,000 | 2,127,700 | 85 | 600 |
+| `test_10_spsc_quat_ring_throughput` | Lock-free `SpscQuatRing` push/pop throughput | 25,000 | 2,206,700 | 88 | 83,200 |
+| `test_11_hard_rt_engine_overrun_failsafe` | `HardRtEngine` sub-ms timing & fail-safe latch | 20,000 | 7,005,400 | 350 | 46,000 |
+| `test_12_full_4x4_motion_stress_storm` | High-frequency 4-axis stepper + 4-actuator stress | 50,000 | 20,868,900 | 417 | 84,500 |
+| `test_13_quat_mod4_and_lane_ops` | Mod-4 algebra, lane swaps/rotations & `QuatWord32` | 40,000 | 8,029,200 | 200 | 92,500 |
+| `test_14_framed_quat_pack4_integrity` | `FramedQuatPack4` checksum & corruption checks | 40,000 | 6,423,000 | 160 | 105,700 |
+| `test_15_spsc_ring_telemetry_and_bounds` | `SpscQuatRing` telemetry, full/empty bounds | 25,000 | 8,654,300 | 346 | 60,000 |
+| `test_16_precision_rounding_and_jitter_window` | `RoundingMode`, `deadband`, `rate_limit` & `JitterWindow` | 30,000 | 7,852,700 | 261 | 9,700 |
+| `test_17_motion_profile_homing_and_backlash` | `TrapezoidProfile`, `HomingController` & backlash | 20,000 | 25,095,000 | 1,254 | 320,100 |
+| `test_18_failsafe_supervisor_and_raw_telemetry` | `FailSafeSupervisor` & `unsafe` raw telemetry write | 25,000 | 18,490,100 | 739 | 28,000 |
+
+# With release:
+
+| Test Name | Category / Scope | Iterations | Total Time (ns) | Avg / Iter (ns) | Max / Iter (ns) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `test_01_quat_basic_algebra` | Quaternary 2-bit encoding & modular algebra | 50,000 | 1,993,500 | 39 | 168,900 |
+| `test_02_quat_pack4_75_percent_savings` | `QuatPack4` 1-byte packing (75% size reduction) | 50,000 | 1,758,200 | 35 | 11,200 |
+| `test_03_fixed32_basic_math` | `Fixed32` (Q32.32) saturating arithmetic | 50,000 | 1,708,300 | 34 | 41,900 |
+| `test_04_quat_pack4_vector_ops` | Vector lane operations on `QuatPack4` | 40,000 | 1,380,500 | 34 | 45,200 |
+| `test_05_quat_word32_16_lanes` | `QuatWord32` 16 quaternary lanes in 4 bytes | 40,000 | 1,242,000 | 31 | 6,700 |
+| `test_06_quat_stream_pack_unpack` | `QuatStream` slice packing & unpacking | 30,000 | 958,700 | 31 | 22,700 |
+| `test_07_gear_ratio_bidirectional` | `GearRatio` forward & reverse Q32.32 conversion | 30,000 | 1,060,800 | 35 | 93,600 |
+| `test_08_stepper_axis_ramping` | `StepperAxis` ramping & step accumulation | 25,000 | 803,000 | 32 | 4,100 |
+| `test_09_closed_loop_actuator_pid` | `ClosedLoopActuator` PID position tracking | 25,000 | 924,200 | 36 | 6,200 |
+| `test_10_spsc_quat_ring_throughput` | Lock-free `SpscQuatRing` push/pop throughput | 25,000 | 1,089,700 | 43 | 297,400 |
+| `test_11_hard_rt_engine_overrun_failsafe` | `HardRtEngine` sub-ms timing & fail-safe latch | 20,000 | 2,090,700 | 104 | 36,100 |
+| `test_12_full_4x4_motion_stress_storm` | High-frequency 4-axis stepper + 4-actuator stress | 50,000 | 6,651,400 | 133 | 7,400 |
+| `test_13_quat_mod4_and_lane_ops` | Mod-4 algebra, lane swaps/rotations & `QuatWord32` | 40,000 | 1,356,400 | 33 | 115,400 |
+| `test_14_framed_quat_pack4_integrity` | `FramedQuatPack4` checksum & corruption checks | 40,000 | 1,320,400 | 33 | 38,400 |
+| `test_15_spsc_ring_telemetry_and_bounds` | `SpscQuatRing` telemetry, full/empty bounds | 25,000 | 1,082,000 | 43 | 25,100 |
+| `test_16_precision_rounding_and_jitter_window` | `RoundingMode`, `deadband`, `rate_limit` & `JitterWindow` | 30,000 | 940,500 | 31 | 5,200 |
+| `test_17_motion_profile_homing_and_backlash` | `TrapezoidProfile`, `HomingController` & backlash | 20,000 | 2,424,100 | 121 | 85,700 |
+| `test_18_failsafe_supervisor_and_raw_telemetry` | `FailSafeSupervisor` & `unsafe` raw telemetry write | 25,000 | 3,853,500 | 154 | 78,700 |
 
 ## Library Structure
 
 ```text
 quat_robotics/
-├── Cargo.toml
-└── src/
-    ├── lib.rs
-    ├── logic.rs
-    ├── precision.rs
-    ├── stepper.rs
-    └── actuator.rs
+├── src/
+│   ├── lib.rs         # Public re-exports, no_std & zero-heap crate root
+│   ├── logic.rs       # Quat, QuatPack4, QuatWord32, QuatStream, FramedQuatPack4 & lock-free SpscQuatRing + telemetry
+│   ├── precision.rs   # Fixed32 (Q32.32), RoundingMode, deadband, rate_limit, GearRatio & JitterWindow
+│   ├── stepper.rs     # StepperAxis, QuatStepperBank, RampConfig, TrapezoidProfile, HomingController & BacklashCompensator
+│   ├── actuator.rs    # MultiActuatorBank, PidConfig, FailSafeSupervisor, HardRtEngine & unsafe raw telemetry write
+│   └── ports.rs       # Hardware/transport port traits & abstractions
+├── examples/
+│   ├── quat_stream_ring.rs        # Packing, framing & SPSC ring flow
+│   ├── precision_jitter.rs        # Fixed-point math, gear ratio & jitter window
+│   ├── motion_homing_backlash.rs  # Trapezoid profile, homing & backlash compensation
+│   └── failsafe_telemetry.rs      # Fail-safe supervisor, RT engine & raw telemetry
+├── tests/
+│   └── prop.rs        # Property-based tests (proptest)
+├── README.md          # Overview, features, usage & examples
+├── Safety.md          # unsafe contracts, SPSC & raw pointer invariants
+└── RELEASE_NOTES.md   # Release highlights & example run outputs
 ```
 
-- `src/lib.rs`: Declares the `#![no_std]` crate root, exposes the submodules, re-exports core types, and contains the test and benchmark suite.
-- `src/logic.rs`: Defines `Quat`, `QuatPack4`, `QuatWord32`, `QuatStream`, `LogicError`, and the lock-free `SpscQuatRing`.
-- `src/precision.rs`: Implements `Fixed32` fixed-point arithmetic, bidirectional `GearRatio` scaling, and `RtBudget` nanosecond deadline/jitter tracking.
-- `src/stepper.rs`: Implements `StepCmd`, `LimitFlags`, `RampConfig`, `StepperAxis`, `StepperError`, and the 4-channel `QuatStepperBank`.
-- `src/actuator.rs`: Implements `ActuatorCmd`, `PidConfig`, `PidState`, `ClosedLoopActuator`, `MultiActuatorBank`, `EngineStatus`, and `HardRtEngine`.
+## Runnable Examples & Verification Summary
+
+Run each example from the repository root:
+
+```bash
+cargo run --example quat_stream_ring
+cargo run --example precision_jitter
+cargo run --example motion_homing_backlash
+cargo run --example failsafe_telemetry
+```
+
+### Summary of Example Runs
+
+* **`quat_stream_ring`**: Packs 8 quaternary states (`Quat`) into 2 bytes (`[E4, 85]`), encodes verified `FramedQuatPack4` frames, and moves them through a capacity-`7` lock-free `SpscQuatRing` (`drops=0`, `high_water=2`).
+* **`precision_jitter`**: Demonstrates `RoundingMode` (`RoundNearest` vs. `Trunc`), `deadband`, `rate_limit`, zero-error bidirectional `GearRatio` pulse/output conversions, and `JitterWindow<8>` average/window jitter tracking.
+* **`motion_homing_backlash`**: Runs a `TrapezoidProfile` move to target `16` (`21` ticks), completes a `HomingController` sequence to `pos=0` (`10` ticks), and compensates `3` reversal slack steps via `BacklashCompensator`.
+* **`failsafe_telemetry`**: Exercises `FailSafeSupervisor` warning/latch escalation and latch clearing, `HardRtEngine` deadline overrun detection (`140000ns` on tick `#3`), and raw `EngineTelemetry` snapshot writes.
 
 ## Importing and Using the Library
 
@@ -89,6 +152,39 @@ pub fn run_one_tick(engine: &mut HardRtEngine<64>, elapsed_ns: u64) -> EngineSta
     let cmd_pack = QuatPack4::new(Quat::One, Quat::One, Quat::Zero, Quat::Three);
     let _ = engine.submit_pack(cmd_pack);
     engine.tick(elapsed_ns)
+}
+```
+
+### Framed Commands, Signal Shaping & Safety Supervision
+
+```rust
+use quat_robotics::{
+    actuator::FailSafeSupervisor,
+    logic::{FramedQuatPack4, Quat, QuatPack4, SpscQuatRing},
+    precision::{Fixed32, JitterWindow, RoundingMode},
+};
+
+pub fn run_framed_control_step(
+    ring: &SpscQuatRing<16>,
+    supervisor: &mut FailSafeSupervisor,
+    jitter: &mut JitterWindow<8>,
+    raw_cmd: Fixed32,
+    prev_cmd: Fixed32,
+    meas_pos: Fixed32,
+    sample_ns: u64,
+) -> Option<Quat> {
+    let pack = QuatPack4::new(Quat::One, Quat::Two, Quat::Zero, Quat::One);
+    let frame = FramedQuatPack4::encode(pack, Quat::One);
+    let decoded = frame.decode_verified().ok()?;
+    let _ = ring.push(decoded);
+
+    let shaped = raw_cmd
+        .deadband(Fixed32::from_ratio(1, 50))
+        .rate_limit(prev_cmd, Fixed32::from_ratio(1, 4))
+        .mul_q32_rounded(Fixed32::ONE, RoundingMode::RoundNearest);
+
+    jitter.push(sample_ns);
+    Some(supervisor.evaluate_feedback(shaped, meas_pos))
 }
 ```
 

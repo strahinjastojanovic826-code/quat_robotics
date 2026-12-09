@@ -160,6 +160,38 @@ impl ClosedLoopActuator {
 
         self.position = self.position.saturating_add(self.velocity);
     }
+
+    /// Steps closed-loop control using external measured position feedback (`measured_pos`)
+    /// and updates `supervisor` if a following error occurs.
+    pub fn step_tick_with_feedback(
+        &mut self,
+        q: Quat,
+        measured_pos: Fixed32,
+        supervisor: &mut FailSafeSupervisor,
+    ) -> Quat {
+        let level = supervisor.evaluate_feedback(self.position, measured_pos);
+        if level == Quat::Three {
+            self.cmd = ActuatorCmd::HoldBrake;
+            self.target_pos = measured_pos;
+            self.velocity = Fixed32::ZERO;
+            self.pid_state.reset();
+            return level;
+        }
+        self.step_tick(q);
+        level
+    }
+
+    pub const fn telemetry(&self, measured_pos: Fixed32, safety_quat: Quat) -> ActuatorTelemetry {
+        ActuatorTelemetry {
+            cmd: self.cmd,
+            target_pos: self.target_pos,
+            commanded_pos: self.position,
+            measured_pos,
+            velocity: self.velocity,
+            safety_quat,
+        }
+    }
+
 }
 
 pub struct MultiActuatorBank {
@@ -298,4 +330,120 @@ impl<const RING_CAP: usize> HardRtEngine<RING_CAP> {
     pub fn last_stepper_error(&self, lane: usize) -> Option<StepperError> {
         self.steppers.last_errors.get(lane).copied().flatten()
     }
+
+    pub const fn telemetry(&self, status: EngineStatus) -> EngineTelemetry {
+        let b: &RtBudget = &self.budget;
+        EngineTelemetry {
+            status,
+            active_pack: self.active_pack,
+            fail_safe_active: self.fail_safe_active,
+            total_ticks: b.total_ticks,
+            last_exec_ns: b.last_exec_ns,
+            min_exec_ns: b.min_exec_ns,
+            max_exec_ns: b.max_exec_ns,
+            avg_exec_ns: b.avg_exec_ns,
+            overrun_count: b.overrun_count,
+            overrun_streak: b.overrun_streak,
+            max_overrun_streak: b.max_overrun_streak,
+        }
+    }
+
+    /// Writes an `EngineTelemetry` snapshot to a caller-provided raw destination pointer.
+    ///
+    /// # Safety
+    /// - `dst` must be non-null, properly aligned for `EngineTelemetry`, and valid for writes
+    ///   of `size_of::<EngineTelemetry>()` bytes.
+    /// - The caller must ensure no concurrent read or write aliases `dst` during this call.
+    #[inline(always)]
+    pub unsafe fn write_telemetry_raw(&self, status: EngineStatus, dst: *mut EngineTelemetry) {
+        let snap = self.telemetry(status);
+        // SAFETY: Caller guarantees `dst` is aligned, non-null, valid for writes of `EngineTelemetry`,
+        // and not concurrently aliased.
+        unsafe {
+            core::ptr::write(dst, snap);
+        }
+    }
+    
+}
+
+/// Safety escalation level encoded in 2-bit quaternary logic (`Quat`):
+/// - `Quat::Zero`  -> Nominal operation
+/// - `Quat::One`   -> Warning / following error threshold exceeded (soft hold)
+/// - `Quat::Two`   -> Controlled braking active
+/// - `Quat::Three` -> Critical fail-safe latched
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailSafeSupervisor {
+    pub level_quat: Quat,
+    pub max_following_error: Fixed32,
+    pub warning_count: u32,
+    pub latched: bool,
+}
+
+impl FailSafeSupervisor {
+    pub const fn new(max_following_error: Fixed32) -> Self {
+        Self {
+            level_quat: Quat::Zero,
+            max_following_error: max_following_error.abs_sat(),
+            warning_count: 0,
+            latched: false,
+        }
+    }
+
+    pub const fn clear_latch(&mut self) {
+        self.latched = false;
+        self.level_quat = Quat::Zero;
+    }
+
+    /// Evaluates commanded vs measured position feedback and updates `level_quat`.
+    pub fn evaluate_feedback(
+        &mut self,
+        commanded_pos: Fixed32,
+        measured_pos: Fixed32,
+    ) -> Quat {
+        if self.latched {
+            self.level_quat = Quat::Three;
+            return Quat::Three;
+        }
+
+        let err = commanded_pos.saturating_sub(measured_pos).abs_sat();
+        if err.0 > self.max_following_error.0 {
+            self.warning_count = self.warning_count.saturating_add(1);
+            self.latched = true;
+            self.level_quat = Quat::Three;
+            Quat::Three
+        } else if err.0 > (self.max_following_error.0 >> 1) {
+            self.level_quat = Quat::One;
+            Quat::One
+        } else {
+            self.level_quat = Quat::Zero;
+            Quat::Zero
+        }
+    }
+}
+
+/// Telemetry snapshot of a single closed-loop actuator and external feedback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActuatorTelemetry {
+    pub cmd: ActuatorCmd,
+    pub target_pos: Fixed32,
+    pub commanded_pos: Fixed32,
+    pub measured_pos: Fixed32,
+    pub velocity: Fixed32,
+    pub safety_quat: Quat,
+}
+
+/// Telemetry snapshot of the real-time engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineTelemetry {
+    pub status: EngineStatus,
+    pub active_pack: QuatPack4,
+    pub fail_safe_active: bool,
+    pub total_ticks: u64,
+    pub last_exec_ns: u64,
+    pub min_exec_ns: u64,
+    pub max_exec_ns: u64,
+    pub avg_exec_ns: u64,
+    pub overrun_count: u32,
+    pub overrun_streak: u32,
+    pub max_overrun_streak: u32,
 }

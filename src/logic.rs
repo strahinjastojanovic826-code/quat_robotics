@@ -41,6 +41,24 @@ impl Quat {
     pub const fn dec(self) -> Self {
         Self::from_bits(self.bits().wrapping_sub(1) & 0b11)
     }
+
+    /// Quaternary addition mod 4: `(self + rhs) mod 4`.
+    #[inline(always)]
+    pub const fn add_mod4(self, rhs: Self) -> Self {
+        Self::from_bits((self.bits() + rhs.bits()) & 0b11)
+    }
+
+    /// Quaternary subtraction mod 4: `(self - rhs) mod 4`.
+    #[inline(always)]
+    pub const fn sub_mod4(self, rhs: Self) -> Self {
+        Self::from_bits(self.bits().wrapping_sub(rhs.bits()) & 0b11)
+    }
+
+    /// Quaternary complement/negation mod 4: `(4 - self) mod 4`.
+    #[inline(always)]
+    pub const fn neg_mod4(self) -> Self {
+        Self::from_bits((4u8.wrapping_sub(self.bits())) & 0b11)
+    }
 }
 
 /// 4 quaternary states packed into 1 byte (2 bits/lane = 75% savings vs 4 bytes).
@@ -66,14 +84,14 @@ impl QuatPack4 {
 
     #[inline(always)]
     pub const fn get(self, lane: u8) -> Quat {
-        let shift = (lane & 0b11) * 2;
+        let shift: u8 = (lane & 0b11) * 2;
         Quat::from_bits((self.0 >> shift) & 0b11)
     }
 
     #[inline(always)]
     pub const fn set(self, lane: u8, val: Quat) -> Self {
-        let shift = (lane & 0b11) * 2;
-        let mask = !(0b11u8 << shift);
+        let shift: u8 = (lane & 0b11) * 2;
+        let mask: u8 = !(0b11u8 << shift);
         Self((self.0 & mask) | (val.bits() << shift))
     }
 
@@ -113,10 +131,10 @@ impl QuatPack4 {
     /// Selects lane from `a` when selector lane is `Zero` or `One`, else from `b`.
     #[inline(always)]
     pub const fn mux_ab(self, sel: QuatPack4, a: QuatPack4, b: QuatPack4) -> Self {
-        let mut out = Self(0);
-        let mut lane = 0u8;
+        let mut out: QuatPack4 = Self(0);
+        let mut lane: u8 = 0u8;
         while lane < 4 {
-            let chosen = match sel.get(lane) {
+            let chosen: Quat = match sel.get(lane) {
                 Quat::Zero | Quat::One => a.get(lane),
                 Quat::Two | Quat::Three => b.get(lane),
             };
@@ -125,6 +143,70 @@ impl QuatPack4 {
         }
         let _ = self;
         out
+    }
+
+    /// Checked lane access (`0..4`).
+    #[inline(always)]
+    pub const fn try_get(self, lane: u8) -> Result<Quat, LogicError> {
+        if lane >= 4 {
+            return Err(LogicError::InvalidLane);
+        }
+        Ok(self.get(lane))
+    }
+
+    /// Checked lane mutation (`0..4`).
+    #[inline(always)]
+    pub const fn try_set(self, lane: u8, val: Quat) -> Result<Self, LogicError> {
+        if lane >= 4 {
+            return Err(LogicError::InvalidLane);
+        }
+        Ok(self.set(lane, val))
+    }
+
+    /// Swaps two quaternary lanes (`a` and `b` in `0..4`).
+    #[inline(always)]
+    pub const fn swap_lanes(self, a: u8, b: u8) -> Result<Self, LogicError> {
+        if a >= 4 || b >= 4 {
+            return Err(LogicError::InvalidLane);
+        }
+        let qa: Quat = self.get(a);
+        let qb: Quat = self.get(b);
+        let step1: QuatPack4 = self.set(a, qb);
+        Ok(step1.set(b, qa))
+    }
+
+    /// Rotates lanes to the left by `steps` positions (mod 4).
+    #[inline(always)]
+    pub const fn rotl_lanes(self, steps: u8) -> Self {
+        let s: u8 = steps & 0b11;
+        let mut out: QuatPack4 = Self(0);
+        let mut i: u8 = 0u8;
+        while i < 4 {
+            let src_lane: u8 = (i + s) & 0b11;
+            out = out.set(i, self.get(src_lane));
+            i += 1;
+        }
+        out
+    }
+
+    /// Lane-wise quaternary sum mod 4 across all 4 channels.
+    #[inline(always)]
+    pub const fn add_mod4_all(self, rhs: Self) -> Self {
+        Self::new(
+            self.get(0).add_mod4(rhs.get(0)),
+            self.get(1).add_mod4(rhs.get(1)),
+            self.get(2).add_mod4(rhs.get(2)),
+            self.get(3).add_mod4(rhs.get(3)),
+        )
+    }
+
+    /// Computes a single quaternary checksum symbol (sum mod 4 of all 4 lanes).
+    #[inline(always)]
+    pub const fn quat_checksum(self) -> Quat {
+        self.get(0)
+            .add_mod4(self.get(1))
+            .add_mod4(self.get(2))
+            .add_mod4(self.get(3))
     }
 }
 
@@ -146,21 +228,51 @@ impl QuatWord32 {
 
     #[inline(always)]
     pub const fn get_pack(self, pack_idx: u8) -> QuatPack4 {
-        let shift = (pack_idx & 0b11) * 8;
+        let shift: u8 = (pack_idx & 0b11) * 8;
         QuatPack4(((self.0 >> shift) & 0xFF) as u8)
     }
 
     #[inline(always)]
     pub const fn get_quat(self, index_16: u8) -> Quat {
-        let shift = (index_16 & 0b1111) * 2;
+        let shift: u8 = (index_16 & 0b1111) * 2;
         Quat::from_bits(((self.0 >> shift) & 0b11) as u8)
     }
 
     #[inline(always)]
     pub const fn set_quat(self, index_16: u8, val: Quat) -> Self {
-        let shift = (index_16 & 0b1111) * 2;
-        let mask = !(0b11u32 << shift);
+        let shift: u8 = (index_16 & 0b1111) * 2;
+        let mask: u32 = !(0b11u32 << shift);
         Self((self.0 & mask) | ((val.bits() as u32) << shift))
+    }
+
+    /// Checked access to one of the 16 quaternary symbols (`0..16`).
+    #[inline(always)]
+    pub const fn try_get_quat(self, index_16: u8) -> Result<Quat, LogicError> {
+        if index_16 >= 16 {
+            return Err(LogicError::InvalidLane);
+        }
+        Ok(self.get_quat(index_16))
+    }
+
+    /// Checked update of one of the 16 quaternary symbols (`0..16`).
+    #[inline(always)]
+    pub const fn try_set_quat(self, index_16: u8, val: Quat) -> Result<Self, LogicError> {
+        if index_16 >= 16 {
+            return Err(LogicError::InvalidLane);
+        }
+        Ok(self.set_quat(index_16, val))
+    }
+
+    /// Computes quaternary checksum across all 16 symbols (mod 4).
+    #[inline(always)]
+    pub const fn quat_checksum(self) -> Quat {
+        let mut acc: Quat = Quat::Zero;
+        let mut idx: u8 = 0u8;
+        while idx < 16 {
+            acc = acc.add_mod4(self.get_quat(idx));
+            idx += 1;
+        }
+        acc
     }
 }
 
@@ -170,6 +282,8 @@ pub enum LogicError {
     BufferEmpty,
     OutputTooSmall,
     InvalidCapacity,
+    InvalidLane,
+    ParityMismatch,
 }
 
 /// Stateless stream packer/unpacker (4 quats per byte).
@@ -182,17 +296,17 @@ impl QuatStream {
     }
 
     pub fn pack_slice(src: &[Quat], dst: &mut [u8]) -> Result<usize, LogicError> {
-        let needed = Self::packed_len(src.len());
+        let needed: usize = Self::packed_len(src.len());
         if dst.len() < needed {
             return Err(LogicError::OutputTooSmall);
         }
-        let mut out_idx = 0;
-        let mut i = 0;
+        let mut out_idx: usize = 0;
+        let mut i: usize = 0;
         while i < src.len() {
-            let q0 = src[i];
-            let q1 = if i + 1 < src.len() { src[i + 1] } else { Quat::Zero };
-            let q2 = if i + 2 < src.len() { src[i + 2] } else { Quat::Zero };
-            let q3 = if i + 3 < src.len() { src[i + 3] } else { Quat::Zero };
+            let q0: Quat = src[i];
+            let q1: Quat = if i + 1 < src.len() { src[i + 1] } else { Quat::Zero };
+            let q2: Quat = if i + 2 < src.len() { src[i + 2] } else { Quat::Zero };
+            let q3: Quat = if i + 3 < src.len() { src[i + 3] } else { Quat::Zero };
             dst[out_idx] = QuatPack4::new(q0, q1, q2, q3).raw();
             out_idx += 1;
             i += 4;
@@ -201,14 +315,14 @@ impl QuatStream {
     }
 
     pub fn unpack_slice(src: &[u8], dst: &mut [Quat]) -> Result<usize, LogicError> {
-        let max_quats = src.len().saturating_mul(4);
+        let max_quats: usize = src.len().saturating_mul(4);
         if dst.len() < max_quats {
             return Err(LogicError::OutputTooSmall);
         }
-        let mut written = 0;
+        let mut written: usize = 0;
         for &byte in src {
-            let pack = QuatPack4(byte);
-            let mut lane = 0u8;
+            let pack: QuatPack4 = QuatPack4(byte);
+            let mut lane: u8 = 0u8;
             while lane < 4 {
                 dst[written] = pack.get(lane);
                 written += 1;
@@ -219,14 +333,77 @@ impl QuatStream {
     }
 }
 
-/// Lock-free Single-Producer Single-Consumer ring buffer for `QuatPack4` frames.
+/// Compact 16-bit frame carrying a 4-lane `QuatPack4` payload (low byte)
+/// plus a quaternary checksum (`Quat`) and 2-bit sequence counter (`Quat`) in the high byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramedQuatPack4(pub u16);
+
+impl FramedQuatPack4 {
+    /// Encodes `payload` with quaternary checksum and sequence tag `seq`.
+    #[inline(always)]
+    pub const fn encode(payload: QuatPack4, seq: Quat) -> Self {
+        let csum: u16 = payload.quat_checksum().bits() as u16;
+        let seq_bits: u16 = seq.bits() as u16;
+        let meta: u16 = (csum & 0b11) | ((seq_bits & 0b11) << 2);
+        Self((payload.raw() as u16) | (meta << 8))
+    }
+
+    /// Extracts raw payload without validation.
+    #[inline(always)]
+    pub const fn payload_unchecked(self) -> QuatPack4 {
+        QuatPack4((self.0 & 0x00FF) as u8)
+    }
+
+    /// Extracts quaternary sequence symbol (`0..3` mod 4).
+    #[inline(always)]
+    pub const fn seq(self) -> Quat {
+        let meta: u8 = (self.0 >> 8) as u8;
+        Quat::from_bits((meta >> 2) & 0b11)
+    }
+
+    /// Verifies quaternary checksum and returns the payload or `LogicError::ParityMismatch`.
+    #[inline(always)]
+    pub const fn decode_verified(self) -> Result<QuatPack4, LogicError> {
+        let payload: QuatPack4 = self.payload_unchecked();
+        let meta: u8 = (self.0 >> 8) as u8;
+        let expected_csum: u8 = payload.quat_checksum().bits() & 0b11;
+        let actual_csum: u8 = meta & 0b11;
+        if expected_csum != actual_csum {
+            return Err(LogicError::ParityMismatch);
+        }
+        Ok(payload)
+    }
+}
+
+/// Cache-line aligned wrapper to reduce false sharing between producer and consumer atomics.
+#[repr(align(64))]
+#[derive(Debug)]
+pub struct CacheAligned<T>(pub T);
+
+impl<T> CacheAligned<T> {
+    #[inline(always)]
+    pub const fn new(val: T) -> Self {
+        Self(val)
+    }
+}
+
+/// Lock-free Single-Producer Single-Consumer ring buffer for `QuatPack4` frames
+/// with cache-line separation and lightweight telemetry counters.
 /// Note: `N` should be >= 2; uses slot capacity `N - 1` to avoid head/tail ambiguity.
 pub struct SpscQuatRing<const N: usize> {
     slots: [UnsafeCell<QuatPack4>; N],
-    head: AtomicUsize,
-    tail: AtomicUsize,
+    head: CacheAligned<AtomicUsize>,
+    tail: CacheAligned<AtomicUsize>,
+    drop_count: CacheAligned<AtomicUsize>,
+    empty_count: CacheAligned<AtomicUsize>,
+    high_water: CacheAligned<AtomicUsize>,
 }
 
+// SAFETY: `SpscQuatRing<N>` enforces single-producer (`push`) and single-consumer (`pop`)
+// access disciplines. `head` uses `Release` on publish and `Acquire` on read; `tail` uses
+// `Release` on slot release and `Acquire` on read. Producer writes exclusively to `slots[h]`
+// when `(h + 1) % N != t`, and consumer reads exclusively from `slots[t]` when `t != h`,
+// preventing concurrent read/write data races on the same `UnsafeCell`.
 unsafe impl<const N: usize> Sync for SpscQuatRing<N> {}
 
 impl<const N: usize> SpscQuatRing<N> {
@@ -234,13 +411,16 @@ impl<const N: usize> SpscQuatRing<N> {
         const INIT: UnsafeCell<QuatPack4> = UnsafeCell::new(QuatPack4(0));
         Self {
             slots: [INIT; N],
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
+            head: CacheAligned::new(AtomicUsize::new(0)),
+            tail: CacheAligned::new(AtomicUsize::new(0)),
+            drop_count: CacheAligned::new(AtomicUsize::new(0)),
+            empty_count: CacheAligned::new(AtomicUsize::new(0)),
+            high_water: CacheAligned::new(AtomicUsize::new(0)),
         }
     }
 
     #[inline(always)]
-    pub fn capacity(&self) -> usize {
+    pub const fn capacity(&self) -> usize {
         N.saturating_sub(1)
     }
 
@@ -249,8 +429,8 @@ impl<const N: usize> SpscQuatRing<N> {
         if N == 0 {
             return 0;
         }
-        let h = self.head.load(Ordering::Acquire);
-        let t = self.tail.load(Ordering::Acquire);
+        let h: usize = self.head.0.load(Ordering::Acquire);
+        let t: usize = self.tail.0.load(Ordering::Acquire);
         if h >= t {
             h - t
         } else {
@@ -269,15 +449,31 @@ impl<const N: usize> SpscQuatRing<N> {
         if N < 2 {
             return Err(LogicError::InvalidCapacity);
         }
-        let h = self.head.load(Ordering::Relaxed);
-        let next_h = (h + 1) % N;
-        if next_h == self.tail.load(Ordering::Acquire) {
+        let h: usize = self.head.0.load(Ordering::Relaxed);
+        let next_h: usize = (h + 1) % N;
+        let t: usize = self.tail.0.load(Ordering::Acquire);
+        if next_h == t {
+            self.drop_count.0.fetch_add(1, Ordering::Relaxed);
             return Err(LogicError::BufferFull);
         }
+
+        // SAFETY: `next_h != t` guarantees `slots[h]` is not currently being read by the
+        // single consumer, and single-producer discipline guarantees no other writer accesses
+        // `slots[h]`. Writing `item` before `head.store(..., Release)` publishes the slot safely.
         unsafe {
             *self.slots[h].get() = item;
         }
-        self.head.store(next_h, Ordering::Release);
+        self.head.0.store(next_h, Ordering::Release);
+
+        let cur_len: usize = if next_h >= t {
+            next_h - t
+        } else {
+            N - t + next_h
+        };
+        let prev_hw: usize = self.high_water.0.load(Ordering::Relaxed);
+        if cur_len > prev_hw {
+            self.high_water.0.store(cur_len, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -287,14 +483,29 @@ impl<const N: usize> SpscQuatRing<N> {
         if N < 2 {
             return Err(LogicError::InvalidCapacity);
         }
-        let t = self.tail.load(Ordering::Relaxed);
-        if t == self.head.load(Ordering::Acquire) {
+        let t: usize = self.tail.0.load(Ordering::Relaxed);
+        let h: usize = self.head.0.load(Ordering::Acquire);
+        if t == h {
+            self.empty_count.0.fetch_add(1, Ordering::Relaxed);
             return Err(LogicError::BufferEmpty);
         }
-        let val = unsafe { *self.slots[t].get() };
-        let next_t = (t + 1) % N;
-        self.tail.store(next_t, Ordering::Release);
+
+        // SAFETY: `t != h` guarantees `slots[t]` was fully written and published by the single
+        // producer prior to `head.store(..., Release)`, and single-consumer discipline guarantees
+        // exclusive read access to `slots[t]` until `tail.store(..., Release)` advances `t`.
+        let val: QuatPack4 = unsafe { *self.slots[t].get() };
+        let next_t: usize = (t + 1) % N;
+        self.tail.0.store(next_t, Ordering::Release);
         Ok(val)
+    }
+
+    #[inline(always)]
+    pub fn telemetry(&self) -> (usize, usize, usize) {
+        (
+            self.drop_count.0.load(Ordering::Relaxed),
+            self.empty_count.0.load(Ordering::Relaxed),
+            self.high_water.0.load(Ordering::Relaxed),
+        )
     }
 }
 

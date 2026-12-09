@@ -1,12 +1,15 @@
 [package]
 name = "quat_robotics"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["Strale <strahinjastojanovic826@gmail.com>"]
 description = "Zero-allocation no_std quaternary logic (00, 01, 10, 11) and sub-millisecond hard-real-time stepper and actuator control library"
 license = "AGPL-3.0-only"
-repository = "https://github.com/your-username/quat_robotics"
+repository = "https://github.com/strahinjastojanovic826-code/quat_robotics"
 keywords = ["robotics", "real-time", "no-std", "stepper", "embedded"]
 categories = ["embedded", "no-std", "science::robotics"]
 
 [dependencies]
+
+[dev-dependencies]
+proptest = "1"
